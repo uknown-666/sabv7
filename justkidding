@@ -1,0 +1,624 @@
+local Http = game:GetService("HttpService")
+local TPS = game:GetService("TeleportService")
+local StarterGui = game:GetService("StarterGui")
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+local TextService = game:GetService("TextService")
+local Workspace = game:GetService("Workspace")
+local CoreGui = game:GetService("CoreGui")
+
+while not Players.LocalPlayer do task.wait() end
+local player = Players.LocalPlayer
+local ALLOWED_PLACE_ID = 109983668079237
+local RETRY_DELAY = 0.1
+local SETTINGS_FILE = "ServerHopperSettings.json"
+local GUI_STATE_FILE = "ServerHopperGUIState.json"
+local API_STATE_FILE = "ServerHopperAPIState.json"
+
+local settings = {
+    minGeneration = 1000000,
+    targetNames = {},
+    blacklistNames = {},
+    targetRarity = "",
+    targetMutation = "",
+    minPlayers = 2,
+    sortOrder = "Desc",
+    autoStart = true,
+    customSoundId = "rbxassetid://9167433166",
+    hopCount = 0,
+    recentVisited = {},
+    notificationDuration = 4
+}
+
+local guiState = {
+    isMinimized = false,
+    position = {
+        XScale = 0.5,
+        XOffset = -125,
+        YScale = 0.6,
+        YOffset = -150
+    }
+}
+
+local apiState = {
+    mainApiUses = 0,
+    cachedServers = {},
+    lastCacheUpdate = 0,
+    useCachedServers = false
+}
+
+local isRunning = false
+local currentConnection = nil
+local foundPodiumsData = {}
+local monitoringConnection = nil
+local autoHopping = false
+
+local folderExists = game.Workspace:FindFirstChild("FolderHopperCheck") ~= nil
+local alreadyHereFolderExists = game.Workspace:FindFirstChild("Sigmahopper") ~= nil
+
+local mutationColors = {
+    Gold = Color3.fromRGB(255, 215, 0),
+    Diamond = Color3.fromRGB(0, 255, 255),
+    Lava = Color3.fromRGB(255, 100, 0),
+    Bloodrot = Color3.fromRGB(255, 0, 0),
+    Candy = Color3.fromRGB(255, 182, 193),
+    Normal = Color3.fromRGB(255, 255, 255),
+    Default = Color3.fromRGB(255, 255, 255)
+}
+
+local cachedPlots = nil
+local cachedPodiums = nil
+local lastPodiumCheck = 0
+local PODIUM_CACHE_DURATION = 1
+
+local function checkAPIAvailability()
+    local mainAPI = "https://games.roblox.com/v1/games/" .. ALLOWED_PLACE_ID .. "/servers/Public?sortOrder=" .. settings.sortOrder .. "&limit=100&excludeFullGames=true"
+    local success, response = pcall(function() return game:HttpGet(mainAPI) end)
+    return success and response ~= ""
+end
+
+local function saveSettings()
+    local success, error = pcall(function()
+        writefile(SETTINGS_FILE, Http:JSONEncode(settings))
+    end)
+    if not success then
+        print("Failed to save settings:", error)
+    end
+end
+
+local function loadSettings()
+    local success, data = pcall(function()
+        return readfile(SETTINGS_FILE)
+    end)
+    if success then
+        local loadedSettings = Http:JSONDecode(data)
+        for key, value in pairs(loadedSettings) do
+            if settings[key] ~= nil then
+                settings[key] = value
+            end
+        end
+    end
+end
+
+local function saveGUIState()
+    local success, error = pcall(function()
+        writefile(GUI_STATE_FILE, Http:JSONEncode(guiState))
+    end)
+    if not success then
+        print("Failed to save GUI state:", error)
+    end
+end
+
+local function loadGUIState()
+    local success, data = pcall(function()
+        return readfile(GUI_STATE_FILE)
+    end)
+    if success then
+        local loadedState = Http:JSONDecode(data)
+        for key, value in pairs(loadedState) do
+            if guiState[key] ~= nil then
+                guiState[key] = value
+            end
+        end
+    end
+end
+
+local function saveAPIState()
+    local success, error = pcall(function()
+        writefile(API_STATE_FILE, Http:JSONEncode(apiState))
+    end)
+    if not success then
+        print("Failed to save API state:", error)
+    end
+end
+
+local function loadAPIState()
+    local success, data = pcall(function()
+        return readfile(API_STATE_FILE)
+    end)
+    if success then
+        local loadedState = Http:JSONDecode(data)
+        for key, value in pairs(loadedState) do
+            if apiState[key] ~= nil then
+                apiState[key] = value
+            end
+        end
+    end
+end
+
+local function showNotification(title, text)
+    _G.ShowInfoNotification(title, text, settings.notificationDuration or 4)
+end
+
+local function playFoundSound()
+    local sound = Instance.new("Sound")
+    sound.SoundId = settings.customSoundId
+    sound.Volume = 1
+    sound.PlayOnRemove = true
+    sound.Parent = workspace
+    sound:Destroy()
+end
+
+local function extractNumber(str)
+    if not str then return 0 end
+    local numberStr = str:match("%$(.-)/s")
+    if not numberStr then return 0 end
+    numberStr = numberStr:gsub("%s", "")
+    local multiplier = 1
+    if numberStr:lower():find("k") then
+        multiplier = 1000
+        numberStr = numberStr:gsub("[kK]", "")
+    elseif numberStr:lower():find("m") then
+        multiplier = 1000000
+        numberStr = numberStr:gsub("[mM]", "")
+    elseif numberStr:lower():find("b") then
+        multiplier = 1000000000
+        numberStr = numberStr:gsub("[bB]", "")
+    end
+    return (tonumber(numberStr) or 0) * multiplier
+end
+
+local function getMutationTextAndColor(mutation)
+    if not mutation or mutation.Visible == false then
+        return "Normal", Color3.fromRGB(255, 255, 255), false
+    end
+    local name = mutation.Text
+    if name == "" then
+        return "Normal", Color3.fromRGB(255, 255, 255), false
+    end
+    if name == "Rainbow" then
+        return "Rainbow", Color3.new(1, 1, 1), true
+    end
+    local color = mutationColors[name] or Color3.fromRGB(255, 255, 255)
+    return name, color, false
+end
+
+local function isPlayerBase(plot)
+    local sign = plot:FindFirstChild("PlotSign")
+    if sign then
+        local yourBase = sign:FindFirstChild("YourBase")
+        if yourBase and yourBase.Enabled then
+            return true
+        end
+    end
+    return false
+end
+
+local function getAllPodiums()
+    if cachedPodiums and tick() - lastPodiumCheck < PODIUM_CACHE_DURATION then
+        return cachedPodiums
+    end
+    
+    local podiums = {}
+    
+    if not cachedPlots then
+        cachedPlots = Workspace:FindFirstChild("Plots")
+    end
+    
+    if not cachedPlots then 
+        lastPodiumCheck = tick()
+        cachedPodiums = podiums
+        return podiums 
+    end
+    
+    local plotChildren = cachedPlots:GetChildren()
+    
+    for i = 1, #plotChildren do
+        local plot = plotChildren[i]
+        
+        if not isPlayerBase(plot) then
+            -- Original search method
+            local animalPods = plot:FindFirstChild("AnimalPodiums")
+            if animalPods then
+                local podChildren = animalPods:GetChildren()
+                for j = 1, #podChildren do
+                    local pod = podChildren[j]
+                    local base = pod:FindFirstChild("Base")
+                    if base then
+                        local spawn = base:FindFirstChild("Spawn")
+                        if spawn then
+                            local attach = spawn:FindFirstChild("Attachment")
+                            if attach then
+                                local animalOverhead = attach:FindFirstChild("AnimalOverhead")
+                                if animalOverhead and (base:IsA("BasePart") or base:IsA("Model")) then
+                                    table.insert(podiums, { 
+                                        overhead = animalOverhead, 
+                                        base = base,
+                                        pod = pod,
+                                        plot = plot
+                                    })
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+            
+            -- Alternative search method
+            if plot:IsA("Model") then
+                for _, model in pairs(plot:GetChildren()) do
+                    if model:IsA("Model") then
+                        for _, obj in pairs(model:GetDescendants()) do
+                            if obj:IsA("Attachment") and obj.Name == "OVERHEAD_ATTACHMENT" then
+                                local overhead = obj:FindFirstChild("AnimalOverhead")
+                                if overhead then
+                                    -- Find a suitable base, perhaps the parent model or something
+                                    local base = model:FindFirstChild("Base") or model
+                                    if base and (base:IsA("BasePart") or base:IsA("Model")) then
+                                        table.insert(podiums, { 
+                                            overhead = overhead, 
+                                            base = base,
+                                            pod = model,
+                                            plot = plot
+                                        })
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    
+    lastPodiumCheck = tick()
+    cachedPodiums = podiums
+    return podiums
+end
+
+local function getPrimaryPartPosition(obj)
+    if not obj then return nil end
+    if obj:IsA("Model") and obj.PrimaryPart then
+        return obj.PrimaryPart.Position
+    elseif obj:IsA("BasePart") then
+        return obj.Position
+    end
+    return nil
+end
+
+local function getServersFromAPI(baseUrl, isMainAPI)
+    local servers = {}
+    local cursor = ""
+    local maxPages = 3
+    
+    if isMainAPI then
+        apiState.mainApiUses = apiState.mainApiUses + 1
+        saveAPIState()
+    end
+    
+    for page = 1, maxPages do
+        local url = baseUrl
+        if cursor ~= "" then url = url .. "&cursor=" .. cursor end
+        
+        local success, response = pcall(function() return game:HttpGet(url) end)
+        if not success then break end
+        
+        local body = Http:JSONDecode(response)
+        if not body.data then break end
+        
+        for _, v in body.data do
+            if v.playing and v.maxPlayers and v.playing >= settings.minPlayers and v.playing < v.maxPlayers and v.id ~= game.JobId and not table.find(settings.recentVisited, v.id) then
+                table.insert(servers, v.id)
+                if not table.find(apiState.cachedServers, v.id) then
+                    table.insert(apiState.cachedServers, v.id)
+                end
+            end
+        end
+        
+        cursor = body.nextPageCursor or ""
+        if cursor == "" then break end
+    end
+    
+    while #apiState.cachedServers > 300 do
+        table.remove(apiState.cachedServers, 1)
+    end
+    
+    apiState.lastCacheUpdate = tick()
+    saveAPIState()
+    return servers
+end
+
+local function getCachedServers()
+    local availableServers = {}
+    local recentCount = math.min(#settings.recentVisited, 5)
+    local recentServers = {}
+    
+    for i = #settings.recentVisited - recentCount + 1, #settings.recentVisited do
+        if settings.recentVisited[i] then
+            table.insert(recentServers, settings.recentVisited[i])
+        end
+    end
+    
+    for _, serverId in ipairs(apiState.cachedServers) do
+        if not table.find(recentServers, serverId) and serverId ~= game.JobId then
+            table.insert(availableServers, serverId)
+        end
+    end
+    
+    return availableServers
+end
+
+local function findClosestModel(podiumBase, models)
+    if not podiumBase then return nil end
+    local podiumPos = getPrimaryPartPosition(podiumBase)
+    if not podiumPos then return nil end
+    
+    local closestModel = nil
+    local minDistance = math.huge
+    
+    for i = 1, #models do
+        local model = models[i]
+        local modelPos = getPrimaryPartPosition(model)
+        if modelPos then
+            local distance = (podiumPos - modelPos).Magnitude
+            if distance < minDistance then
+                minDistance = distance
+                closestModel = model
+            end
+        end
+    end
+    
+    return closestModel
+end
+
+local function isStolenPodium(overhead)
+    if not overhead then return false end
+    local stolenLabel = overhead:FindFirstChild("Stolen")
+    if stolenLabel and stolenLabel:IsA("TextLabel") then
+        return string.upper(stolenLabel.Text) == "FUSING"
+    end
+    return false
+end
+
+local function getAvailableServers()
+    if apiState.mainApiUses >= 3 or apiState.useCachedServers then
+        if not checkAPIAvailability() then
+            apiState.useCachedServers = true
+            saveAPIState()
+            return getCachedServers()
+        else
+            apiState.useCachedServers = false
+            apiState.mainApiUses = 0
+            saveAPIState()
+        end
+    end
+    
+    local mainAPI = "https://games.roblox.com/v1/games/" .. ALLOWED_PLACE_ID .. "/servers/Public?sortOrder=" .. settings.sortOrder .. "&limit=100&excludeFullGames=true"
+    local servers = getServersFromAPI(mainAPI, true)
+    
+    if #servers > 0 then return servers end
+    
+    apiState.useCachedServers = true
+    saveAPIState()
+    return getCachedServers()
+end
+
+local function matchesFilters(labels, overhead)
+    if isStolenPodium(overhead) then
+        return false
+    end
+    
+    local genValue = extractNumber(labels.Generation)
+    local hasTargetName = false
+    
+    if #settings.targetNames > 0 then
+        for i = 1, #settings.targetNames do
+            local name = settings.targetNames[i]
+            if name ~= "" and string.find(string.lower(labels.DisplayName), string.lower(name)) then
+                hasTargetName = true
+                break
+            end
+        end
+        if not hasTargetName then return false end
+    end
+    
+    if settings.targetMutation ~= "" then
+        if string.lower(labels.Mutation) ~= string.lower(settings.targetMutation) then
+            return false
+        end
+        return true
+    end
+    
+    if hasTargetName then
+        return true
+    end
+    
+    if genValue < settings.minGeneration then
+        return false
+    end
+    
+    if #settings.blacklistNames > 0 then
+        for i = 1, #settings.blacklistNames do
+            local name = settings.blacklistNames[i]
+            if name ~= "" and string.find(string.lower(labels.DisplayName), string.lower(name)) then
+                return false
+            end
+        end
+    end
+    
+    if settings.targetRarity ~= "" then
+        if string.lower(labels.Rarity) ~= string.lower(settings.targetRarity) then
+            return false
+        end
+    end
+    
+    return true
+end
+
+local function checkPodiumsForWebhooksAndFilters()
+    if game.PlaceId ~= ALLOWED_PLACE_ID then
+        return false, {}
+    end
+    
+    local podiums = getAllPodiums()
+    local filteredPodiums = {}
+    
+    local workspaceModels = {}
+    for _, child in ipairs(workspace:GetChildren()) do
+        if child:IsA("Model") then
+            table.insert(workspaceModels, child)
+        end
+    end
+    
+    for i = 1, #podiums do
+        local podium = podiums[i]
+        
+        if isStolenPodium(podium.overhead) then
+            continue
+        end
+        
+        local displayNameLabel = podium.overhead:FindFirstChild("DisplayName")
+        local genLabel = podium.overhead:FindFirstChild("Generation")
+        local rarityLabel = podium.overhead:FindFirstChild("Rarity")
+        
+        if displayNameLabel and genLabel and rarityLabel then
+            local mutation = podium.overhead:FindFirstChild("Mutation")
+            local mutText, _, _ = getMutationTextAndColor(mutation)
+            
+            local modelText = string.format("%s Generation: %s Mutation: %s Rarity: %s", 
+                displayNameLabel.Text, 
+                genLabel.Text, 
+                mutText, 
+                rarityLabel.Text)
+            
+            local genValue = extractNumber(genLabel.Text)
+            local displayName = displayNameLabel.Text
+            
+            local labels = {
+                DisplayName = displayNameLabel.Text,
+                Generation = genLabel.Text,
+                Mutation = mutText,
+                Rarity = rarityLabel.Text
+            }
+            
+            if matchesFilters(labels, podium.overhead) then
+                local closestModel = findClosestModel(podium.base, workspaceModels)
+                table.insert(filteredPodiums, { 
+                    base = podium.base, 
+                    labels = labels, 
+                    closestModel = closestModel, 
+                    overhead = podium.overhead,
+                    pod = podium.pod,
+                    plot = podium.plot
+                })
+            end
+        end
+    end
+    
+    return #filteredPodiums > 0, filteredPodiums
+end
+
+local function formatGeneration(genStr)
+    local genValue = extractNumber(genStr)
+    if genValue >= 1000000000 then
+        return string.format("%.1fB", genValue / 1000000000)
+    elseif genValue >= 1000000 then
+        return string.format("%.1fM", genValue / 1000000)
+    elseif genValue >= 1000 then
+        return string.format("%.1fK", genValue / 1000)
+    else
+        return tostring(genValue)
+    end
+end
+
+local function tryTeleportWithRetries()
+    if not isRunning then
+        return
+    end
+
+    local attempts = 0
+    local maxAttempts = 5
+    while attempts < maxAttempts and isRunning do
+        local servers = getAvailableServers()
+        if #servers == 0 then
+            task.wait(RETRY_DELAY)
+            attempts = attempts + 1
+            continue
+        end
+        local randomServer = servers[math.random(1, #servers)]
+        local success, err = pcall(function()
+            TPS:TeleportToPlaceInstance(ALLOWED_PLACE_ID, randomServer)
+        end)
+        if success then
+            return
+        else
+            if not isRunning then
+                return
+            end
+            task.wait(RETRY_DELAY)
+            attempts = attempts + 1
+        end
+    end
+    if isRunning then
+        isRunning = false
+    end
+end
+
+local function monitorFoundPodiums()
+    if monitoringConnection then
+        monitoringConnection:Disconnect()
+    end
+    
+    monitoringConnection = RunService.Heartbeat:Connect(function()
+        if not isRunning or #foundPodiumsData == 0 then return end
+        
+        local lostAny = false
+        local lostPodiums = {}
+        
+        for i = #foundPodiumsData, 1, -1 do
+            local data = foundPodiumsData[i]
+            if data and data.overhead and data.overhead.Parent then
+                local displayNameLabel = data.overhead:FindFirstChild("DisplayName")
+                if displayNameLabel and displayNameLabel.Text then
+                    local currentLabels = {
+                        DisplayName = displayNameLabel.Text,
+                        Generation = data.labels and data.labels.Generation or "Unknown",
+                        Mutation = data.labels and data.labels.Mutation or "Normal",
+                        Rarity = data.labels and data.labels.Rarity or "None"
+                    }
+                    
+                    if not matchesFilters(currentLabels, data.overhead) then
+                        table.insert(lostPodiums, data.labels.DisplayName)
+                        table.remove(foundPodiumsData, i)
+                        lostAny = true
+                    end
+                else
+                    table.insert(lostPodiums, data.labels.DisplayName)
+                    table.remove(foundPodiumsData, i)
+                    lostAny = true
+                end
+            else
+                if data then
+                    table.insert(lostPodiums, data.labels.DisplayName)
+                    table.remove(foundPodiumsData, i)
+                    lostAny = true
+                end
+            end
+        end
+        
+        if lostAny then
+            local lostText = ""
+            if #lostPodium
